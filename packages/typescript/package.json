@@ -1,0 +1,20 @@
+{
+  "name": "@aial/core",
+  "version": "0.1.0-alpha.0",
+  "description": "AI Accountability Ledger: tamper-evident, hash-chained audit logs for autonomous AI agents.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "bin": { "aial-verify": "./dist/cli.js" },
+  "files": ["dist", "README.md"],
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.test.json && node --test 'build-test/test/*.test.js'",
+    "vectors": "tsc -p tsconfig.test.json && node build-test/test/gen-vectors.js"
+  },
+  "keywords": ["ai-safety", "audit-log", "hash-chain", "merkle", "transparency", "agents", "accountability"],
+  "devDependencies": { "typescript": "^5.6.0", "@types/node": "^22.0.0" }
+}
