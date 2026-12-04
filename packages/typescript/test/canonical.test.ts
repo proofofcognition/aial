@@ -22,6 +22,11 @@ test("rejects floats and unsafe integers", () => {
   assert.equal(canonicalize(-0), "0");
 });
 
+test("bodies may carry floats, serialized as RFC 8785 requires", () => {
+  assert.equal(canonicalize({ a: 1.5, b: 1e21, c: 0.000001, d: 1e-7, e: -0 }, { allowFloats: true }), '{"a":1.5,"b":1e+21,"c":0.000001,"d":1e-7,"e":0}');
+  assert.throws(() => canonicalize(NaN, { allowFloats: true }), CanonicalizationError);
+});
+
 test("drops undefined object members, rejects non-plain objects", () => {
   assert.equal(canonicalize({ a: undefined, b: 1 }), '{"b":1}');
   assert.throws(() => canonicalize(new Date()), CanonicalizationError);

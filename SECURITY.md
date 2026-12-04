@@ -27,7 +27,8 @@ specification's cryptographic rules. Especially:
   attacker could exploit to show different verdicts to different verifiers.
 
 Out of scope: weaknesses in a deployment's own key custody or infrastructure,
-and the development-only `LocalFileWitness` and in-memory stores.
+and the development-only `InProcessWitness`, `LocalFileTimestamper`, in-memory
+stores and in-memory body vault.
 
 ## Supported versions
 

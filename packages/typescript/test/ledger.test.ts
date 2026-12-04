@@ -1,169 +1,246 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import {
+  checkpointText, Ed25519Signer, eventDigest, formatNote, InProcessWitness, Ledger, LedgerRejected, LocalFileTimestamper, MemoryStore,
+  NOT_ESTABLISHED, parseNote, signNoteLine, verifyConsistencyProof, verifyInclusionProof, verifyLedger, type CosigningWitness,
+} from "../src/index.js";
+import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawnSync } from "node:child_process";
-import {
-  Ed25519Signer, JsonlFileStore, Ledger, LocalFileWitness, verifyBody, verifyConsistencyProof,
-  verifyInclusionProof, verifyLedger, type StoredEvent,
-} from "../src/index.js";
-import { AGENT, CP, fixedClock, makeLedger } from "./helpers.js";
+import { CP_ID, exported, handStatement, ORIGIN, setup } from "./helpers.js";
 
-async function populated() {
-  const t = makeLedger();
-  for (let i = 0; i < 5; i++) {
-    await t.ledger.append({ stream: "s/a", type: "action.executed", capture_point: CP, actor: AGENT, ext: { action: "tool.search" } });
-    await t.ledger.append({ stream: "s/b", type: "memory.update", capture_point: CP, actor: AGENT, risk: "medium" });
-  }
-  await t.ledger.checkpoint();
-  await t.ledger.append({ stream: "s/a", type: "action.executed", capture_point: CP, actor: AGENT, risk: "high" });
-  await t.ledger.checkpoint();
-  return t;
+async function busy(t: Awaited<ReturnType<typeof setup>>, n = 3) {
+  for (let i = 0; i < n; i++) await t.capture.run({ name: "tool.search", risk: "low", input: { q: `q${i}` } }, (x) => ({ ok: x }));
 }
 
-async function report(t: Awaited<ReturnType<typeof populated>>, mutate?: (e: StoredEvent[]) => StoredEvent[]) {
-  let events = await t.store.events();
-  if (mutate) events = mutate(events);
-  return verifyLedger({ events, checkpoints: await t.store.checkpoints(), publicKeys: t.keys });
-}
-
-test("a clean ledger verifies as valid", async () => {
-  const t = await populated();
-  const r = await report(t);
-  assert.deepEqual(r.errors, []);
-  assert.equal(r.verdict, "valid");
-  assert.equal(r.badge, "PoC Proven · Level 1 verified");
-  assert.equal(r.events, 11);
-  const evs = await t.store.events();
-  assert.equal(evs[10]!.header.seq, 5);
-  assert.ok(evs[10]!.header.sig, "high-risk events are signed by default");
-  assert.equal(evs[0]!.header.prev, "sha256:" + "0".repeat(64));
+test("a clean run verifies and reports claims, never a badge", async () => {
+  const t = await setup();
+  await busy(t);
+  await t.seal();
+  const r = verifyLedger(await exported(t));
+  assert.equal(r.verdict, "valid", JSON.stringify(r));
+  assert.equal(r.claims.integrity, "valid");
+  assert.deepEqual(r.claims.witnessed, { cosigners: 2, of: 2, threshold: 2, met: true });
+  assert.deepEqual(r.claims.capture, { basis: "operator-declared", captured: 6, infra: 0, agent: 0 });
+  assert.match(r.summary, /^integrity: valid; cosigned by 2 of 2 witnesses \(2 required\); capture: operator-declared/);
+  assert.ok(r.summary.endsWith(NOT_ESTABLISHED));
+  assert.ok(!/proven|certif|badge/i.test(JSON.stringify(r)));
 });
 
-test("editing a past event is detected", async () => {
-  const t = await populated();
-  const r = await report(t, (e) => {
-    e[3]!.header.type = "action.blocked";
-    return e;
-  });
-  assert.equal(r.verdict, "invalid");
-  assert.match(r.errors.join("\n"), /stored digest does not match/);
-});
-
-test("editing an event and recomputing its digest is still detected", async () => {
-  const t = await populated();
-  const { eventDigest } = await import("../src/index.js");
-  const r = await report(t, (e) => {
-    e[3]!.header.type = "action.blocked";
-    e[3]!.digest = eventDigest(e[3]!.header);
-    return e;
-  });
-  assert.equal(r.verdict, "invalid");
-  assert.match(r.errors.join("\n"), /prev link is broken|Merkle root/);
-});
-
-test("deleting an event is detected", async () => {
-  const t = await populated();
-  const r = await report(t, (e) => e.filter((_, i) => i !== 4).map((x, i) => ({ ...x, index: i })));
-  assert.equal(r.verdict, "invalid");
-});
-
-test("dropping the tail after a checkpoint is detected", async () => {
-  const t = await populated();
-  const r = await report(t, (e) => e.slice(0, 10));
-  assert.notEqual(r.verdict, "valid");
-});
-
-test("a forged checkpoint signature is detected; an unknown key is unverifiable", async () => {
-  const t = await populated();
-  const cps = await t.store.checkpoints();
-  const forged = await (await import("../src/index.js")).signObject(cps[1]!, Ed25519Signer.generate("ledger-cp-1"));
-  const r1 = await verifyLedger({ events: await t.store.events(), checkpoints: [cps[0]!, forged], publicKeys: t.keys });
-  assert.equal(r1.verdict, "invalid");
-  const r2 = await verifyLedger({ events: await t.store.events(), checkpoints: cps, publicKeys: {} });
-  assert.equal(r2.verdict, "unverifiable");
-});
-
-test("unsealed events make the verdict unverifiable, not valid", async () => {
-  const t = await populated();
-  await t.ledger.append({ stream: "s/a", type: "action.executed", capture_point: CP, actor: AGENT });
-  const r = await report(t);
+test("regression: an empty ledger is not valid", async () => {
+  const t = await setup();
+  await t.seal();
+  const r = verifyLedger(await exported(t));
   assert.equal(r.verdict, "unverifiable");
-  assert.equal(r.unsealed, 1);
+  assert.ok(r.missing.some((m) => m.includes("empty log")));
+  assert.equal(verifyLedger({ events: [], checkpoints: [], policy: t.policy }).verdict, "unverifiable");
 });
 
-test("inclusion and consistency proofs verify with public material only", async () => {
-  const t = await populated();
-  for (const i of [0, 4, 10]) assert.equal(verifyInclusionProof(await t.ledger.proveInclusion(i), t.keys), "valid");
-  const p = await t.ledger.proveInclusion(4);
-  p.event.header.risk = "high";
-  assert.equal(verifyInclusionProof(p, t.keys), "invalid");
-  assert.equal(verifyConsistencyProof(await t.ledger.proveConsistency(0, 1), t.keys), "valid");
+test("regression: a caller cannot claim captured provenance", async () => {
+  const t = await setup();
+  // Unsigned events can only be agent-authored.
+  await assert.rejects(t.ledger.submit(await handStatement(t, {}, null)), LedgerRejected);
+  // A key the Ledger does not know, or a registered key used for another Capture Point.
+  const rogue = Ed25519Signer.generate(t.cpSigner.name);
+  await assert.rejects(t.ledger.submit(await handStatement(t, {}, rogue)), /signature invalid/);
+  await assert.rejects(t.ledger.submit(await handStatement(t, { capture_point: "urn:aial:example.org:other" })), /no valid capture key/);
+  // Agent-submitted events are accepted but counted as such.
+  await t.ledger.submit(await handStatement(t, { type: "self.rationale", authorship: "agent", cp_counter: 0 }, null));
+  await busy(t, 1);
+  await t.seal();
+  const r = verifyLedger(await exported(t));
+  assert.equal(r.verdict, "valid", JSON.stringify(r.errors));
+  assert.deepEqual(r.claims.capture, { basis: "operator-declared", captured: 2, infra: 0, agent: 1 });
+  // Flipping authorship after the fact breaks the event digest and the signature.
+  const ex = await exported(t);
+  ex.events[1]!.header.authorship = "human";
+  ex.events[1]!.digest = eventDigest(ex.events[1]!.header);
+  assert.equal(verifyLedger(ex).verdict, "invalid");
 });
 
-test("bodies are erasable without breaking the chain", async () => {
-  const t = makeLedger();
-  const e = await t.ledger.append({ stream: "s", type: "comms.message_in", capture_point: CP, actor: { kind: "human", id: "u1" }, subject_ref: "subj_1", body: { text: "my email is a@b.c" } });
-  const got = await t.bodies.get(e.header.body_digest!);
-  assert.ok(got && verifyBody(got.body, got.salt, e.header.body_digest!));
-  await t.bodies.eraseSubject("subj_1");
-  assert.equal(await t.bodies.get(e.header.body_digest!), null);
-  await t.ledger.append({ stream: "s", type: "privacy.erasure", capture_point: CP, actor: { kind: "system", id: "dpo-runbook" }, subject_ref: "subj_1" });
+test("an event signed by a key the verifier does not pin is unverifiable", async () => {
+  const t = await setup();
+  await busy(t, 1);
+  await t.seal();
+  const ex = await exported(t);
+  ex.policy = { ...ex.policy, keys: ex.policy.keys.filter((k) => k.role !== "capture") };
+  const r = verifyLedger(ex);
+  assert.equal(r.verdict, "unverifiable");
+  assert.ok(r.missing.some((m) => m.includes("no trusted capture/infra key")));
+});
+
+test("a checkpoint without enough cosignatures is unverifiable, though integrity holds", async () => {
+  const t = await setup();
+  await busy(t);
   await t.ledger.checkpoint();
-  const r = await verifyLedger({ events: await t.store.events(), checkpoints: await t.store.checkpoints(), publicKeys: t.keys });
-  assert.equal(r.verdict, "valid");
+  const r = verifyLedger(await exported(t));
+  assert.equal(r.verdict, "unverifiable");
+  assert.equal(r.claims.integrity, "valid");
+  assert.equal(r.claims.witnessed.met, false);
+  assert.match(r.summary, /cosigned by 0 of 2 witnesses/);
 });
 
-test("rejects malformed events: free fields, tier A self-reports", async () => {
-  const t = makeLedger();
-  await assert.rejects(t.ledger.append({ stream: "s", type: "self.rationale", capture_point: CP, actor: AGENT }), /tier B/);
-  await t.ledger.append({ stream: "s", type: "self.rationale", capture_point: CP, actor: AGENT, tier: "B" });
-  await assert.rejects(t.ledger.append({ stream: "s", type: "Bad Type", capture_point: CP, actor: AGENT }), /type/);
-});
-
-test("concurrent appends get unique, gapless seq numbers", async () => {
-  const t = makeLedger();
-  await Promise.all(Array.from({ length: 50 }, () => t.ledger.append({ stream: "s", type: "action.executed", capture_point: CP, actor: AGENT })));
+test("regression: cosignatures from witnesses outside the policy, or forged ones, do not count", async () => {
+  const t = await setup({ threshold: 1 });
+  await busy(t);
   await t.ledger.checkpoint();
-  const r = await verifyLedger({ events: await t.store.events(), checkpoints: await t.store.checkpoints(), publicKeys: t.keys });
-  assert.equal(r.verdict, "valid");
+  const outsider = new InProcessWitness(Ed25519Signer.generate("outsider.example"), [{ origin: ORIGIN, keyName: t.ledgerSigner.name, publicKey: t.ledgerSigner.publicKey() }], t.clock.sec);
+  // A "witness" that signs anything without checking.
+  const yes: CosigningWitness = { name: t.wSigners[0]!.name, knownSize: async () => 0, addCheckpoint: async () => `— ${t.wSigners[0]!.name} ${Buffer.alloc(76, 1).toString("base64")}\n` };
+  assert.deepEqual((await t.ledger.requestCosignatures([outsider, yes])).sort(), [outsider.name, yes.name].sort());
+  const r = verifyLedger(await exported(t));
+  assert.equal(r.claims.witnessed.cosigners, 0);
+  assert.equal(r.verdict, "unverifiable");
 });
 
-test("JSONL store round-trips, witnesses, and the CLI verifies it", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "aial-"));
-  const cp = Ed25519Signer.generate("cp");
-  const mk = async () => new Ledger({ ledgerId: "l", store: await JsonlFileStore.open(dir), checkpointSigner: cp, clock: fixedClock() });
-  const l1 = await mk();
-  await l1.append({ stream: "s", type: "action.executed", capture_point: CP, actor: AGENT });
-  await l1.checkpoint();
-  const l2 = await mk(); // reopen
-  await l2.append({ stream: "s", type: "action.executed", capture_point: CP, actor: AGENT });
-  await l2.checkpoint();
-  const rec = await l2.witness(new LocalFileWitness(join(dir, "witness.log")));
-  assert.ok(rec);
-  assert.equal(await l2.witness(new LocalFileWitness(join(dir, "witness.log"))), null);
+test("a split view is detected: by witnesses, and by verifiers holding another checkpoint", async () => {
+  const t = await setup();
+  await busy(t, 2);
+  await t.seal();
+  // The operator forks the log with the same key and different history.
+  const forkStore = new MemoryStore();
+  for (const e of (await t.store.events()).slice(0, 2)) await forkStore.appendEvent(e);
+  const fork = new Ledger({ origin: ORIGIN, store: forkStore, signer: t.ledgerSigner, captureKeys: t.ledger["o"].captureKeys, clock: () => new Date(t.clock.now()) });
+  await fork.submit(await handStatement(t, { type: "self.note", authorship: "agent", cp_counter: 0 }, null));
+  await fork.checkpoint();
+  // Honest witnesses refuse to cosign a checkpoint that does not extend what they saw.
+  assert.deepEqual(await fork.requestCosignatures(t.witnesses), []);
+  // A verifier who also saw the fork's checkpoint rejects the main log.
+  const forkNote = (await fork.latestCheckpoint())!;
+  const r = verifyLedger({ ...(await exported(t)), otherCheckpoints: [forkNote] });
+  assert.equal(r.verdict, "invalid");
+  assert.ok(r.errors.some((e) => e.includes("split view")));
+});
 
-  const evs = await l2.store.events();
-  assert.equal(evs[1]!.header.seq, 1);
-  const witnessed = await verifyLedger({
-    events: evs, checkpoints: await l2.store.checkpoints(), witnesses: await l2.store.witnesses(),
-    publicKeys: { cp: cp.publicKey() }, requireWitness: true,
-    witnessVerifiers: { "local-file": async (d) => (await readFile(join(dir, "witness.log"), "utf8")).includes(d) },
-  });
-  assert.equal(witnessed.verdict, "valid");
-  assert.equal(witnessed.badge, "PoC Proven · Level 1 verified · witnessed");
+test("only the ledger key can sign checkpoints, and only inside its validity window", async () => {
+  const t = await setup();
+  await busy(t, 1);
+  await t.seal();
+  const ex = await exported(t);
+  const { text } = parseNote(ex.checkpoints[0]!);
+  const byCapture = Ed25519Signer.fromSeed(t.ledgerSigner.name, Buffer.alloc(32, 9));
+  const forged = formatNote(text, [await signNoteLine(text, byCapture)]);
+  assert.equal(verifyLedger({ ...ex, checkpoints: [forged] }).verdict, "invalid");
+  const expired = { ...ex.policy, keys: ex.policy.keys.map((k) => (k.role === "ledger" ? { ...k, not_after: "2020-01-01T00:00:00Z" } : k)) };
+  const r = verifyLedger({ ...ex, policy: expired });
+  assert.equal(r.verdict, "invalid");
+  assert.ok(r.errors.some((e) => e.includes("not signed by a ledger key valid at its time")));
+  // A checkpoint for another origin is rejected even with a valid signature.
+  const other = checkpointText({ origin: "example.org/other", tree_size: 0, root: Buffer.alloc(32), extensions: ["aial-time 1"] });
+  assert.equal(verifyLedger({ ...ex, checkpoints: [formatNote(other, [await signNoteLine(other, t.ledgerSigner)])] }).verdict, "invalid");
+});
 
-  const cli = join(import.meta.dirname, "..", "src", "cli.js");
-  const key = `cp=${cp.publicKey().toString("base64url")}`;
-  // No verifier for the local-file witness on the CLI, so only run without --require-witness.
-  const ok = spawnSync("node", [cli, dir, "--key", key], { encoding: "utf8" });
-  assert.equal(ok.status, 2, ok.stdout); // receipts present but no verifier for "local-file" on the CLI
-  assert.match(ok.stdout, /verdict: UNVERIFIABLE/);
-  // Tamper with the file and expect exit code 1.
-  const p = join(dir, "events.jsonl");
-  await writeFile(p, (await readFile(p, "utf8")).replace("action.executed", "action.blocked"));
-  const bad = spawnSync("node", [cli, dir, "--key", key], { encoding: "utf8" });
-  assert.equal(bad.status, 1, bad.stdout);
-  assert.match(bad.stdout, /verdict: INVALID/);
+test("edits, deletions, reordering and counter gaps are invalid", async () => {
+  const t = await setup();
+  await busy(t, 3);
+  await t.seal();
+  const ex = await exported(t);
+  const clone = () => structuredClone(ex);
+  const edited = clone();
+  edited.events[2]!.header.risk = "high";
+  assert.equal(verifyLedger(edited).verdict, "invalid");
+  edited.events[2]!.digest = eventDigest(edited.events[2]!.header);
+  assert.equal(verifyLedger(edited).verdict, "invalid");
+  const deleted = clone();
+  deleted.events = deleted.events.filter((_, i) => i !== 3).map((e, i) => ({ ...e, index: i }));
+  assert.equal(verifyLedger(deleted).verdict, "invalid");
+  const swapped = clone();
+  [swapped.events[0], swapped.events[1]] = [swapped.events[1]!, swapped.events[0]!];
+  swapped.events.forEach((e, i) => (e.index = i));
+  assert.equal(verifyLedger(swapped).verdict, "invalid");
+
+  // The Ledger accepts a counter gap (it cannot know why), the verifier flags lost events.
+  const g = await setup();
+  await busy(g, 1);
+  await g.ledger.submit(await handStatement(g, { cp_counter: 5 }));
+  await g.seal();
+  const r = verifyLedger(await exported(g));
+  assert.equal(r.verdict, "invalid");
+  assert.ok(r.errors.some((e) => e.includes("events lost")));
+});
+
+test("Ledger dedupes by event_id and refuses counter replays", async () => {
+  const t = await setup();
+  const s = await handStatement(t);
+  const a = await t.ledger.submit(s);
+  const b = await t.ledger.submit(structuredClone(s));
+  assert.deepEqual(a, b);
+  assert.equal(await t.store.size(), 1);
+  const other = await handStatement(t, { event_id: s.event_id, cp_counter: 1 });
+  await assert.rejects(t.ledger.submit(other), /already used/);
+  await assert.rejects(t.ledger.submit(await handStatement(t, { cp_counter: 0 })), /replay/);
+});
+
+test("signed receipts: wrong ledger, altered or dropped acknowledged events", async () => {
+  const t = await setup();
+  await busy(t, 2);
+  await t.seal();
+  const ex = await exported(t);
+  assert.equal(ex.receipts.length, 4);
+  const wrong = structuredClone(ex);
+  wrong.receipts[0]!.ledger = "example.org/aial/other";
+  assert.ok(verifyLedger(wrong).errors.some((e) => e.includes("issued for ledger")));
+  const forged = structuredClone(ex);
+  forged.receipts[0]!.index = 1;
+  assert.ok(verifyLedger(forged).errors.some((e) => e.includes("signature invalid")));
+
+  // The operator rebuilds the log without the last acknowledged event and signs a new checkpoint after its merge deadline.
+  const forkStore = new MemoryStore();
+  for (const e of (await t.store.events()).slice(0, 3)) await forkStore.appendEvent(e);
+  const fork = new Ledger({ origin: ORIGIN, store: forkStore, signer: t.ledgerSigner, captureKeys: [], clock: () => new Date(t.clock.now() + 600_000) });
+  await fork.checkpoint();
+  const r = verifyLedger({ ...(await fork.export()), policy: t.policy, receipts: ex.receipts });
+  assert.equal(r.verdict, "invalid");
+  assert.ok(r.errors.some((e) => e.includes("merge deadline")));
+});
+
+test("private stream heads match the signed commitment and the events", async () => {
+  const t = await setup();
+  await busy(t, 2);
+  await t.seal();
+  const priv = await t.store.privateHeads();
+  const ok = verifyLedger({ ...(await exported(t)), privateHeads: priv });
+  assert.equal(ok.verdict, "valid", JSON.stringify(ok.errors));
+  assert.equal(ok.claims.stream_heads, "checked");
+  // Heads are not in the public checkpoint text.
+  assert.ok(!(await t.ledger.latestCheckpoint())!.includes("agent-7"));
+  const bad = structuredClone(priv);
+  bad[0]!.heads["agent-7/prod"]!.seq = 99;
+  assert.equal(verifyLedger({ ...(await exported(t)), privateHeads: bad }).verdict, "invalid");
+});
+
+test("timestamps prove existence only and never stand in for witnesses", async () => {
+  const t = await setup();
+  await busy(t, 1);
+  await t.ledger.checkpoint();
+  const dir = await mkdtemp(join(tmpdir(), "aial-ts-"));
+  await t.ledger.timestamp(new LocalFileTimestamper(join(dir, "ts.jsonl")));
+  const r = verifyLedger(await exported(t));
+  assert.equal(r.timestamps, 1);
+  assert.equal(r.verdict, "unverifiable");
+  assert.equal(r.claims.witnessed.cosigners, 0);
+  const ex = await exported(t);
+  ex.timestamps[0]!.tree_size = 99;
+  assert.equal(verifyLedger(ex).verdict, "invalid");
+});
+
+test("inclusion and consistency proofs verify from public material only", async () => {
+  const t = await setup();
+  await busy(t, 2);
+  await t.seal();
+  const c1 = (await t.ledger.latestCheckpoint())!;
+  await busy(t, 2);
+  await t.seal();
+  const p = await t.ledger.proveInclusion(2);
+  assert.equal(verifyInclusionProof(p, t.policy), "valid");
+  const tampered = structuredClone(p);
+  tampered.event.header.risk = "high";
+  assert.equal(verifyInclusionProof(tampered, t.policy), "invalid");
+  assert.equal(verifyInclusionProof(p, { ...t.policy, witness_threshold: 3 }), "unverifiable");
+  const size = Number(parseNote(c1).text.split("\n")[1]);
+  const cons = await t.ledger.proveConsistency(size);
+  assert.equal(verifyConsistencyProof(cons, t.policy), "valid");
+  assert.equal(verifyConsistencyProof({ ...cons, proof: cons.proof.slice(1) }, t.policy), "invalid");
+  await assert.rejects(t.ledger.proveInclusion(99), /not in a checkpoint/);
+  assert.equal(CP_ID.startsWith("urn:aial:"), true);
 });

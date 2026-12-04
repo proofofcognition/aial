@@ -1,44 +1,56 @@
 #!/usr/bin/env node
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { TrustPolicy } from "./keys.js";
 import { readJsonl } from "./store.js";
-import type { Checkpoint, StoredEvent, WitnessReceipt } from "./types.js";
+import type { AppendReceipt, PrivateHeads, StoredEvent, TimestampReceipt } from "./types.js";
 import { verifyLedger } from "./verify.js";
 
-const USAGE = `Usage: aial-verify <ledger-dir> --key <kid>=<base64url-ed25519-public-key> [--key ...] [--require-witness] [--json]
+const USAGE = `Usage: aial-verify <ledger-dir> --policy <trust-policy.json> [--receipts <receipts.jsonl>] [--private-heads] [--json]
 
-Verifies a JSON Lines ledger export (events.jsonl, checkpoints.jsonl, witnesses.jsonl).
+Verifies a ledger export (events.jsonl, checkpoints.jsonl, cosignatures.jsonl,
+timestamps.jsonl) against a trust policy you pinned in advance: the ledger's
+origin and keys, registered Capture Point keys, and the witness set.
+
+Prints the claims that could be checked. It never certifies completeness or
+truthfulness: those need an auditor.
+
 Exit codes: 0 valid, 1 invalid, 2 unverifiable, 64 usage error.`;
 
 async function main(argv: string[]): Promise<number> {
-  const keys: Record<string, Buffer> = {};
   let dir: string | undefined;
+  let policyPath: string | undefined;
+  let receiptsPath: string | undefined;
   let json = false;
-  let requireWitness = false;
+  let priv = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
-    if (a === "--key") {
-      const [kid, k] = (argv[++i] ?? "").split("=");
-      if (!kid || !k) return usage();
-      keys[kid] = Buffer.from(k, "base64url");
-    } else if (a === "--json") json = true;
-    else if (a === "--require-witness") requireWitness = true;
+    if (a === "--policy") policyPath = argv[++i];
+    else if (a === "--receipts") receiptsPath = argv[++i];
+    else if (a === "--private-heads") priv = true;
+    else if (a === "--json") json = true;
     else if (a === "-h" || a === "--help") return usage(0);
     else if (!dir) dir = a;
     else return usage();
   }
-  if (!dir) return usage();
-  const report = await verifyLedger({
+  if (!dir || !policyPath) return usage();
+  const policy = JSON.parse(await readFile(policyPath, "utf8")) as TrustPolicy;
+  const notes = (await readJsonl<{ note: string }>(join(dir, "checkpoints.jsonl"))).map((c) => c.note);
+  const cos = await readJsonl<{ tree_size: number; line: string }>(join(dir, "cosignatures.jsonl"));
+  const sizeOf = (n: string) => Number(n.split("\n")[1]);
+  const report = verifyLedger({
     events: await readJsonl<StoredEvent>(join(dir, "events.jsonl")),
-    checkpoints: await readJsonl<Checkpoint>(join(dir, "checkpoints.jsonl")),
-    witnesses: await readJsonl<WitnessReceipt>(join(dir, "witnesses.jsonl")),
-    publicKeys: keys,
-    requireWitness,
+    checkpoints: notes.map((n) => n + [...new Set(cos.filter((c) => c.tree_size === sizeOf(n)).map((c) => c.line))].join("")),
+    timestamps: await readJsonl<TimestampReceipt>(join(dir, "timestamps.jsonl")),
+    receipts: receiptsPath ? await readJsonl<AppendReceipt>(receiptsPath) : undefined,
+    privateHeads: priv ? await readJsonl<PrivateHeads>(join(dir, "private-heads.jsonl")) : undefined,
+    policy,
   });
   if (json) console.log(JSON.stringify(report, null, 2));
   else {
-    console.log(`verdict: ${report.verdict.toUpperCase()}`);
-    if (report.badge) console.log(`✓ ${report.badge}`);
-    console.log(`events: ${report.events}  checkpoints: ${report.checkpoints}  witnesses: ${report.witnesses}  unsealed: ${report.unsealed}`);
+    console.log(`verdict: ${report.verdict}`);
+    console.log(report.summary);
+    console.log(`events: ${report.events}  checkpoints: ${report.checkpoints}  timestamps: ${report.timestamps}  unsealed: ${report.unsealed}`);
     report.errors.forEach((e) => console.log(`  error: ${e}`));
     report.missing.forEach((m) => console.log(`  missing: ${m}`));
   }
