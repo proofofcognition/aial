@@ -12,7 +12,7 @@
   "engines": { "node": ">=20" },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "tsc -p tsconfig.test.json && node --test 'build-test/test/*.test.js'",
+    "test": "tsc -p tsconfig.test.json && node --test build-test/test/*.test.js",
     "vectors": "tsc -p tsconfig.test.json && node build-test/test/gen-vectors.js"
   },
   "keywords": ["ai-safety", "audit-log", "hash-chain", "merkle", "transparency", "agents", "accountability"],
