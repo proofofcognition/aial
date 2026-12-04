@@ -117,3 +117,33 @@ export function verifyConsistency(
   }
   return sn === 0 && eq(fr, oldRoot) && eq(sr, newRoot);
 }
+
+/**
+ * Compact range over a growing log: O(log n) memory, O(log n) per append, and
+ * the RFC 9162 root at any time without rereading old leaves.
+ */
+export class CompactRange {
+  private nodes: { size: number; hash: Buffer }[] = [];
+  private n = 0;
+
+  get size(): number {
+    return this.n;
+  }
+
+  append(leaf: Uint8Array): void {
+    let node = { size: 1, hash: leafHash(leaf) };
+    while (this.nodes.length && this.nodes[this.nodes.length - 1]!.size === node.size) {
+      const left = this.nodes.pop()!;
+      node = { size: left.size * 2, hash: nodeHash(left.hash, node.hash) };
+    }
+    this.nodes.push(node);
+    this.n++;
+  }
+
+  root(): Buffer {
+    if (this.n === 0) return sha256(new Uint8Array(0));
+    let r = this.nodes[this.nodes.length - 1]!.hash;
+    for (let i = this.nodes.length - 2; i >= 0; i--) r = nodeHash(this.nodes[i]!.hash, r);
+    return r;
+  }
+}

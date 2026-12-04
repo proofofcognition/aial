@@ -1,12 +1,17 @@
 export * from "./types.js";
-export { canonicalize, canonicalBytes, CanonicalizationError } from "./canonical.js";
+export { canonicalize, canonicalBytes, CanonicalizationError, type CanonicalOptions } from "./canonical.js";
 export { sha256, toDigest, fromDigest, isDigest, digestObject, ZERO_DIGEST } from "./hash.js";
-export { validateHeader, eventDigest, commitBody, verifyBody, uuidv7, SPEC_VERSION } from "./event.js";
-export { merkleRoot, inclusionProof, verifyInclusion, consistencyProof, verifyConsistency, leafHash, nodeHash } from "./merkle.js";
-export { Ed25519Signer, signObject, verifyObjectSignature, type Signer, type PublicKeys } from "./sign.js";
-export { MemoryStore, JsonlFileStore, readJsonl, type EventStore } from "./store.js";
-export { MemoryBodyStore, type BodyStore } from "./bodies.js";
-export { Ledger, type AppendInput, type LedgerWriter, type LedgerOptions, type InclusionProof, type ConsistencyProof } from "./ledger.js";
-export { LocalFileWitness, type Witness, type WitnessVerifier } from "./witness.js";
-export { BRAND, verifyLedger, verifyInclusionProof, verifyConsistencyProof, type Verdict, type VerifyReport, type VerifyInput } from "./verify.js";
-export { CapturePoint, guardTools, AuditUnavailableError, ActionBlockedError, type ActionRequest, type Policy, type PolicyDecision, type CapturePointOptions } from "./capture.js";
+export { validateEvent, eventDigest, statementOf, commitBody, verifyBody, subjectTag, uuidv7, SPEC_VERSION, LEDGER_FIELDS, BODY_REQUIRED_FAMILIES } from "./event.js";
+export { merkleRoot, inclusionProof, verifyInclusion, consistencyProof, verifyConsistency, leafHash, nodeHash, CompactRange } from "./merkle.js";
+export { Ed25519Signer, ed25519Verify, signObject, verifyObjectSignature, type Signer } from "./sign.js";
+export { keyFor, keysWithRole, validAt, rawKey, noteKeyId, type KeyRole, type TrustedKey, type TrustPolicy } from "./keys.js";
+export { checkpointText, parseCheckpointText, parseNote, formatNote, signNoteLine, cosignLine, verifyNoteSignature, verifyCosignature, extension, type Checkpoint, type NoteSignature } from "./note.js";
+export { MemoryStore, JsonlFileStore, readJsonl, type EventStore, type CosignatureRecord } from "./store.js";
+export { MemoryBodyVault, ErasureGovernor, ErasureRefused, type BodyVault, type ErasurePolicy } from "./bodies.js";
+export { Ledger, LedgerRejected, type LedgerClient, type LedgerOptions, type InclusionProof, type ConsistencyProof } from "./ledger.js";
+export { InProcessWitness, LocalFileTimestamper, WitnessConflict, type CosigningWitness, type Timestamper, type TrustedLog } from "./witness.js";
+export { verifyLedger, verifyInclusionProof, verifyConsistencyProof, summarize, NOT_ESTABLISHED, type Verdict, type VerifyReport, type VerifyInput, type Claims } from "./verify.js";
+export {
+  CapturePoint, guardTools, AuditUnavailableError, ActionBlockedError, MemoryWal, FileWal, walDigest,
+  type ActionRequest, type Policy, type PolicyDecision, type CapturePointOptions, type EventInput, type WriteAheadLog, type WalEntry,
+} from "./capture.js";

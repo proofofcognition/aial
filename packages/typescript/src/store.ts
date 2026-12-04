@@ -1,43 +1,68 @@
-import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { open, mkdir, readFile, truncate, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { WitnessReceipt, Checkpoint, StoredEvent, StreamHead } from "./types.js";
+import type { PrivateHeads, StoredEvent, StreamHead, TimestampReceipt } from "./types.js";
+
+export interface CosignatureRecord {
+  tree_size: number;
+  line: string;
+}
 
 /**
- * Append-only storage for events, checkpoints and witness receipts.
- *
- * Implementations MUST NOT offer update or delete. Production backends (for
- * example S3 Object Lock in compliance mode, or WORM storage) are separate
- * packages implementing this interface.
+ * Append-only storage for the Ledger. Implementations MUST NOT offer update or
+ * delete, and MUST make a write durable before returning. Production backends
+ * (S3 Object Lock, WORM storage, a tiled log) implement this interface in
+ * their own packages.
  */
 export interface EventStore {
   appendEvent(e: StoredEvent): Promise<void>;
-  appendCheckpoint(cp: Checkpoint): Promise<void>;
-  appendWitness(r: WitnessReceipt): Promise<void>;
-  /** Number of events in the log. */
+  appendCheckpoint(note: string, priv: PrivateHeads): Promise<void>;
+  appendCosignature(c: CosignatureRecord): Promise<void>;
+  appendTimestamp(r: TimestampReceipt): Promise<void>;
   size(): Promise<number>;
-  /** Events with log index in [start, end). */
   events(start?: number, end?: number): Promise<StoredEvent[]>;
-  checkpoints(): Promise<Checkpoint[]>;
-  witnesses(): Promise<WitnessReceipt[]>;
+  indexOf(eventId: string): Promise<number | undefined>;
   heads(): Promise<Record<string, StreamHead>>;
+  /** Last cp_counter accepted per Capture Point. */
+  counters(): Promise<Record<string, number>>;
+  /** Signed checkpoint notes, oldest first, without cosignatures. */
+  checkpoints(): Promise<string[]>;
+  cosignatures(): Promise<CosignatureRecord[]>;
+  timestamps(): Promise<TimestampReceipt[]>;
+  /** Private: stream heads behind each checkpoint's commitment. Not for publication. */
+  privateHeads(): Promise<PrivateHeads[]>;
 }
 
 export class MemoryStore implements EventStore {
   protected ev: StoredEvent[] = [];
-  protected cps: Checkpoint[] = [];
-  protected wit: WitnessReceipt[] = [];
+  protected cps: string[] = [];
+  protected priv: PrivateHeads[] = [];
+  protected cos: CosignatureRecord[] = [];
+  protected ts: TimestampReceipt[] = [];
   protected hd: Record<string, StreamHead> = {};
+  protected ctr: Record<string, number> = {};
+  protected ids = new Map<string, number>();
+
+  protected index(e: StoredEvent): void {
+    if (e.index !== this.ev.length) throw new Error(`expected log index ${this.ev.length}, got ${e.index}`);
+    if (this.ids.has(e.header.event_id)) throw new Error(`duplicate event_id ${e.header.event_id}`);
+    this.ev.push(structuredClone(e));
+    this.ids.set(e.header.event_id, e.index);
+    this.hd[e.header.stream] = { seq: e.header.seq, digest: e.digest };
+    if (e.header.cp_sig) this.ctr[e.header.capture_point] = e.header.cp_counter;
+  }
 
   async appendEvent(e: StoredEvent): Promise<void> {
-    if (e.index !== this.ev.length) throw new Error(`expected log index ${this.ev.length}, got ${e.index}`);
-    this.ev.push(structuredClone(e));
-    this.hd[e.header.stream] = { seq: e.header.seq, digest: e.digest };
+    this.index(e);
   }
-  async appendCheckpoint(cp: Checkpoint): Promise<void> {
-    this.cps.push(structuredClone(cp));
+  async appendCheckpoint(note: string, priv: PrivateHeads): Promise<void> {
+    this.cps.push(note);
+    this.priv.push(structuredClone(priv));
   }
-  async appendWitness(r: WitnessReceipt): Promise<void> {
-    this.wit.push(structuredClone(r));
+  async appendCosignature(c: CosignatureRecord): Promise<void> {
+    this.cos.push({ ...c });
+  }
+  async appendTimestamp(r: TimestampReceipt): Promise<void> {
+    this.ts.push(structuredClone(r));
   }
   async size(): Promise<number> {
     return this.ev.length;
@@ -45,22 +70,36 @@ export class MemoryStore implements EventStore {
   async events(start = 0, end = this.ev.length): Promise<StoredEvent[]> {
     return structuredClone(this.ev.slice(start, end));
   }
-  async checkpoints(): Promise<Checkpoint[]> {
-    return structuredClone(this.cps);
-  }
-  async witnesses(): Promise<WitnessReceipt[]> {
-    return structuredClone(this.wit);
+  async indexOf(eventId: string): Promise<number | undefined> {
+    return this.ids.get(eventId);
   }
   async heads(): Promise<Record<string, StreamHead>> {
     return structuredClone(this.hd);
   }
+  async counters(): Promise<Record<string, number>> {
+    return { ...this.ctr };
+  }
+  async checkpoints(): Promise<string[]> {
+    return [...this.cps];
+  }
+  async cosignatures(): Promise<CosignatureRecord[]> {
+    return this.cos.map((c) => ({ ...c }));
+  }
+  async timestamps(): Promise<TimestampReceipt[]> {
+    return structuredClone(this.ts);
+  }
+  async privateHeads(): Promise<PrivateHeads[]> {
+    return structuredClone(this.priv);
+  }
 }
 
 /**
- * Append-only JSON Lines files in one directory: events.jsonl,
- * checkpoints.jsonl, witnesses.jsonl. Simple, portable and easy to verify with
- * any implementation. Not tamper-proof on its own: pair it with signed
- * checkpoints and external witnesses, or with WORM storage.
+ * Append-only JSON Lines files in one directory. Every write is fsynced to the
+ * file before memory is updated, a torn last line (from a crash mid-write) is
+ * cut off on open, and a LOCK file keeps a second writer out.
+ *
+ * Public files: events.jsonl, checkpoints.jsonl, cosignatures.jsonl,
+ * timestamps.jsonl. Private: private-heads.jsonl (do not publish).
  */
 export class JsonlFileStore extends MemoryStore {
   private constructor(private readonly dir: string) {
@@ -69,37 +108,84 @@ export class JsonlFileStore extends MemoryStore {
 
   static async open(dir: string): Promise<JsonlFileStore> {
     await mkdir(dir, { recursive: true });
+    const lock = join(dir, "LOCK");
+    try {
+      await writeFile(lock, String(process.pid), { flag: "wx" });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST")
+        throw new Error(`${dir} is locked by another writer (remove ${lock} only if that process is gone)`);
+      throw err;
+    }
     const s = new JsonlFileStore(dir);
-    for (const e of await readJsonl<StoredEvent>(join(dir, "events.jsonl"))) await MemoryStore.prototype.appendEvent.call(s, e);
-    s.cps = await readJsonl<Checkpoint>(join(dir, "checkpoints.jsonl"));
-    s.wit = await readJsonl<WitnessReceipt>(join(dir, "witnesses.jsonl"));
+    for (const e of await readJsonl<StoredEvent>(join(dir, "events.jsonl"), true)) s.index(e);
+    const cps = await readJsonl<{ note: string }>(join(dir, "checkpoints.jsonl"), true);
+    const priv = await readJsonl<PrivateHeads>(join(dir, "private-heads.jsonl"), true);
+    s.cps = cps.map((c) => c.note).slice(0, priv.length);
+    s.priv = priv.slice(0, s.cps.length);
+    s.cos = await readJsonl<CosignatureRecord>(join(dir, "cosignatures.jsonl"), true);
+    s.ts = await readJsonl<TimestampReceipt>(join(dir, "timestamps.jsonl"), true);
     return s;
   }
 
+  async close(): Promise<void> {
+    await unlink(join(this.dir, "LOCK")).catch(() => undefined);
+  }
+
+  private async write(name: string, obj: unknown): Promise<void> {
+    const fh = await open(join(this.dir, name), "a");
+    try {
+      await fh.write(JSON.stringify(obj) + "\n");
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+  }
+
   override async appendEvent(e: StoredEvent): Promise<void> {
-    await super.appendEvent(e);
-    await appendFile(join(this.dir, "events.jsonl"), JSON.stringify(e) + "\n");
+    if (e.index !== this.ev.length || this.ids.has(e.header.event_id)) return this.index(e); // throws, nothing written
+    await this.write("events.jsonl", e);
+    this.index(e);
   }
-  override async appendCheckpoint(cp: Checkpoint): Promise<void> {
-    await super.appendCheckpoint(cp);
-    await appendFile(join(this.dir, "checkpoints.jsonl"), JSON.stringify(cp) + "\n");
+  override async appendCheckpoint(note: string, priv: PrivateHeads): Promise<void> {
+    await this.write("private-heads.jsonl", priv);
+    await this.write("checkpoints.jsonl", { note });
+    await super.appendCheckpoint(note, priv);
   }
-  override async appendWitness(r: WitnessReceipt): Promise<void> {
-    await super.appendWitness(r);
-    await appendFile(join(this.dir, "witnesses.jsonl"), JSON.stringify(r) + "\n");
+  override async appendCosignature(c: CosignatureRecord): Promise<void> {
+    await this.write("cosignatures.jsonl", c);
+    await super.appendCosignature(c);
+  }
+  override async appendTimestamp(r: TimestampReceipt): Promise<void> {
+    await this.write("timestamps.jsonl", r);
+    await super.appendTimestamp(r);
   }
 }
 
-export async function readJsonl<T>(path: string): Promise<T[]> {
-  let text: string;
+/**
+ * Read a JSON Lines file. With `repairTail`, an incomplete or unparsable last
+ * line (a write torn by a crash, so never acknowledged) is cut off the file.
+ * Corruption anywhere else is an error.
+ */
+export async function readJsonl<T>(path: string, repairTail = false): Promise<T[]> {
+  let buf: Buffer;
   try {
-    text = await readFile(path, "utf8");
+    buf = await readFile(path);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw err;
   }
-  return text
-    .split("\n")
-    .filter((l) => l.trim() !== "")
-    .map((l) => JSON.parse(l) as T);
+  let end = buf.lastIndexOf(0x0a) + 1; // bytes up to the last complete line
+  const lines = buf.subarray(0, end).toString("utf8").split("\n").slice(0, -1);
+  const out: T[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i]!.trim() === "") continue;
+    try {
+      out.push(JSON.parse(lines[i]!) as T);
+    } catch {
+      if (i !== lines.length - 1) throw new Error(`${path}: corrupt line ${i + 1}`);
+      end -= Buffer.byteLength(lines[i]!) + 1;
+    }
+  }
+  if (end < buf.length && repairTail) await truncate(path, end);
+  return out;
 }

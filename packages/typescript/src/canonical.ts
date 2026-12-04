@@ -1,6 +1,10 @@
 /**
- * JSON Canonicalization Scheme (RFC 8785), restricted to the AIAL profile:
- * numbers must be safe integers (no floats). See spec/SPEC.md §2.
+ * JSON Canonicalization Scheme (RFC 8785).
+ *
+ * Event headers use the AIAL integer profile (safe integers only), which is
+ * the default here. Bodies may hold any finite number: pass
+ * `{ allowFloats: true }` to serialize numbers exactly as RFC 8785 requires
+ * (ECMAScript Number-to-String).
  */
 
 export class CanonicalizationError extends Error {}
@@ -24,12 +28,17 @@ function serializeString(s: string): string {
   return JSON.stringify(s);
 }
 
-export function canonicalize(value: unknown): string {
+export interface CanonicalOptions {
+  allowFloats?: boolean;
+}
+
+export function canonicalize(value: unknown, opts: CanonicalOptions = {}): string {
   if (value === null) return "null";
   switch (typeof value) {
     case "boolean":
       return value ? "true" : "false";
     case "number":
+      if (opts.allowFloats && Number.isFinite(value)) return Object.is(value, -0) ? "0" : String(value);
       if (!Number.isSafeInteger(value)) {
         throw new CanonicalizationError(
           `AIAL canonical JSON allows only safe integers, got ${value}`,
@@ -40,7 +49,7 @@ export function canonicalize(value: unknown): string {
       return serializeString(value);
     case "object": {
       if (Array.isArray(value)) {
-        return "[" + value.map((v) => canonicalize(v)).join(",") + "]";
+        return "[" + value.map((v) => canonicalize(v, opts)).join(",") + "]";
       }
       const proto = Object.getPrototypeOf(value);
       if (proto !== Object.prototype && proto !== null) {
@@ -52,7 +61,7 @@ export function canonicalize(value: unknown): string {
         .sort(compareUtf16);
       return (
         "{" +
-        keys.map((k) => serializeString(k) + ":" + canonicalize(obj[k])).join(",") +
+        keys.map((k) => serializeString(k) + ":" + canonicalize(obj[k], opts)).join(",") +
         "}"
       );
     }
@@ -61,6 +70,6 @@ export function canonicalize(value: unknown): string {
   }
 }
 
-export function canonicalBytes(value: unknown): Buffer {
-  return Buffer.from(canonicalize(value), "utf8");
+export function canonicalBytes(value: unknown, opts: CanonicalOptions = {}): Buffer {
+  return Buffer.from(canonicalize(value, opts), "utf8");
 }

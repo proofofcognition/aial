@@ -1,198 +1,268 @@
-import type { BodyStore } from "./bodies.js";
-import { commitBody, eventDigest, SPEC_VERSION, uuidv7, validateHeader } from "./event.js";
-import { digestObject, fromDigest, toDigest, ZERO_DIGEST } from "./hash.js";
-import { consistencyProof, inclusionProof, merkleRoot } from "./merkle.js";
-import { signObject, type Signer } from "./sign.js";
+import { randomBytes } from "node:crypto";
+import { canonicalBytes } from "./canonical.js";
+import { eventDigest, SPEC_VERSION, statementOf, validateEvent } from "./event.js";
+import { fromDigest, sha256, toDigest, ZERO_DIGEST } from "./hash.js";
+import { rawKey, validAt, type TrustedKey } from "./keys.js";
+import { CompactRange, consistencyProof, inclusionProof } from "./merkle.js";
+import { checkpointText, formatNote, parseCheckpointText, parseNote, signNoteLine } from "./note.js";
+import { signObject, verifyObjectSignature, type Signer } from "./sign.js";
 import type { EventStore } from "./store.js";
-import type { Actor, Checkpoint, EventHeader, Risk, StoredEvent, Tier, WitnessReceipt } from "./types.js";
-import type { Witness } from "./witness.js";
+import type { AppendReceipt, EventHeader, PrivateHeads, SignedStatement, StoredEvent, TimestampReceipt } from "./types.js";
+import type { CosigningWitness, Timestamper } from "./witness.js";
 
-export interface AppendInput {
-  stream: string;
-  type: string;
-  capture_point: string;
-  actor: Actor;
-  tier?: Tier;
-  risk?: Risk;
-  occurred_at?: string;
-  subject_ref?: string;
-  correlation_id?: string;
-  ext?: Record<string, unknown>;
-  /** Stored outside the chain in the BodyStore; only its salted digest enters the header. */
-  body?: unknown;
-  /** Sign this header with the event signer. Defaults to true for risk "high". */
-  sign?: boolean;
-}
-
-/** The minimal interface a Capture Point needs. A remote Ledger client implements the same. */
-export interface LedgerWriter {
-  append(input: AppendInput): Promise<StoredEvent>;
+/** What a Capture Point needs from a Ledger. A remote client (HTTP) implements the same. */
+export interface LedgerClient {
+  submit(statement: SignedStatement): Promise<AppendReceipt>;
 }
 
 export interface LedgerOptions {
-  ledgerId: string;
+  /** Log origin, a schema-less URL such as "example.org/aial/agents-prod". */
+  origin: string;
   store: EventStore;
-  /** Signs checkpoints. In production this must sit outside the agent's trust domain (e.g. KMS). */
-  checkpointSigner: Signer;
-  /** Optional per-event signer (the Capture Point's key), used for high-risk events by default. */
-  eventSigner?: Signer;
-  bodies?: BodyStore;
+  /** The Ledger's own key (role "ledger"): signs checkpoints and append receipts. */
+  signer: Signer;
+  /** Registered Capture Point and infrastructure keys (roles "capture" and "infra"). Only these give captured or infra provenance. */
+  captureKeys: TrustedKey[];
+  /** Maximum merge delay: accepted events are in a signed checkpoint within this time. Default 120 s. */
+  maxMergeDelayMs?: number;
   clock?: () => Date;
-  /** Event id generator. Defaults to UUIDv7. */
-  newEventId?: () => string;
+  /** Source of salt for the private heads commitment. Default crypto.randomBytes; override only for test vectors. */
+  random?: (n: number) => Buffer;
 }
 
 export interface InclusionProof {
   event: StoredEvent;
-  checkpoint: Checkpoint;
+  /** Signed checkpoint note (with any cosignatures). */
+  checkpoint: string;
   proof: string[];
 }
 
 export interface ConsistencyProof {
-  from: Checkpoint;
-  to: Checkpoint;
+  from: string;
+  to: string;
   proof: string[];
 }
 
+export class LedgerRejected extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "LedgerRejected";
+  }
+}
+
 /**
- * The Ledger: assigns seq and received_at, chains each stream, seals the log
- * into signed checkpoints, and submits checkpoints to Witnesses.
- *
- * In production this runs in its own trust domain, never inside the agent's
- * process. It is usable in-process here for development and tests.
+ * The Ledger: checks Capture Point signatures, assigns seq, prev and
+ * received_at, chains each stream, returns signed append receipts, and signs
+ * C2SP checkpoints over the whole log. In production it runs in its own
+ * trust domain, never in the agent's process.
  */
-export class Ledger implements LedgerWriter {
+export class Ledger implements LedgerClient {
   private queue: Promise<unknown> = Promise.resolve();
   private readonly clock: () => Date;
+  private range?: CompactRange;
+  private lastCheckpointTime = 0;
 
-  constructor(private readonly opts: LedgerOptions) {
-    this.clock = opts.clock ?? (() => new Date());
+  constructor(private readonly o: LedgerOptions) {
+    this.clock = o.clock ?? (() => new Date());
+    for (const k of o.captureKeys)
+      if ((k.role !== "capture" && k.role !== "infra") || !k.capture_point) throw new Error(`key ${k.name} is not a capture or infra key`);
   }
 
-  get id(): string {
-    return this.opts.ledgerId;
+  /** Last cp_counter accepted from a Capture Point (-1 if none). Lets a restarted Capture Point resume its counter. */
+  async lastCounter(capturePoint: string): Promise<number> {
+    return (await this.o.store.counters())[capturePoint] ?? -1;
+  }
+
+  get origin(): string {
+    return this.o.origin;
   }
   get store(): EventStore {
-    return this.opts.store;
+    return this.o.store;
   }
 
-  /** Serialize writes so seq and prev assignment cannot race. */
   private exclusive<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.queue.then(fn, fn);
     this.queue = run.catch(() => undefined);
     return run;
   }
 
-  append(input: AppendInput): Promise<StoredEvent> {
-    return this.exclusive(async () => {
-      const { store, bodies, eventSigner } = this.opts;
-      const now = this.clock().toISOString();
-      const head = (await store.heads())[input.stream];
-      const risk = input.risk ?? "low";
+  private async compactRange(): Promise<CompactRange> {
+    if (!this.range) {
+      const r = new CompactRange();
+      for (const e of await this.o.store.events()) r.append(fromDigest(e.digest));
+      this.range = r;
+    }
+    return this.range;
+  }
 
-      let body_digest: string | null = null;
-      let body_uri: string | undefined;
-      if (input.body !== undefined) {
-        if (!bodies) throw new Error("append with a body requires a BodyStore");
-        const c = commitBody(input.body);
-        body_digest = c.body_digest;
-        body_uri = await bodies.put(c.body_digest, input.body, c.salt, input.subject_ref);
+  /** Accept a statement from a Capture Point. Idempotent: resubmitting the same event returns its receipt. */
+  submit(statement: SignedStatement): Promise<AppendReceipt> {
+    return this.exclusive(async () => {
+      const { store } = this.o;
+      const s = structuredClone(statement);
+      const problems = validateEvent(s, "statement");
+      if (problems.length) throw new LedgerRejected(`invalid statement: ${problems.join("; ")}`);
+      const now = this.clock();
+
+      if (s.cp_sig) {
+        const key = this.o.captureKeys.find((k) => k.name === s.cp_sig!.kid && k.capture_point === s.capture_point && validAt(k, now.getTime()));
+        if (!key) throw new LedgerRejected(`no valid capture key "${s.cp_sig.kid}" registered for ${s.capture_point}`);
+        if (!verifyObjectSignature(s, rawKey(key), "cp_sig")) throw new LedgerRejected("Capture Point signature invalid");
       }
 
-      let header: EventHeader = {
-        aial: SPEC_VERSION,
-        stream: input.stream,
-        seq: head ? head.seq + 1 : 0,
-        event_id: (this.opts.newEventId ?? uuidv7)(),
-        type: input.type,
-        tier: input.tier ?? "A",
-        capture_point: input.capture_point,
-        occurred_at: input.occurred_at ?? now,
-        received_at: now,
-        actor: input.actor,
-        risk,
-        body_digest,
-        prev: head ? head.digest : ZERO_DIGEST,
-        ...(input.subject_ref !== undefined && { subject_ref: input.subject_ref }),
-        ...(input.correlation_id !== undefined && { correlation_id: input.correlation_id }),
-        ...(body_uri !== undefined && { body_uri }),
-        ...(input.ext !== undefined && { ext: input.ext }),
-      };
-      const problems = validateHeader(header);
-      if (problems.length) throw new Error(`invalid event: ${problems.join("; ")}`);
-      if (eventSigner && (input.sign ?? risk === "high")) header = await signObject(header, eventSigner);
+      const existing = await store.indexOf(s.event_id);
+      if (existing !== undefined) {
+        const [e] = await store.events(existing, existing + 1);
+        // A Capture Point that lost our reply may resubmit the same event from its buffer, re-signed with buffered:true.
+        // Both versions carry a verified signature from the same key, so that is the same event.
+        const core = (x: object) => {
+          const { buffered: _b, ...rest } = statementOf(x);
+          return canonicalBytes(rest);
+        };
+        const signed = !!s.cp_sig && !!e!.header.cp_sig;
+        const same = signed
+          ? core(e!.header).equals(core(s))
+          : !s.cp_sig && !e!.header.cp_sig && canonicalBytes(statementOf(e!.header)).equals(canonicalBytes(statementOf(s)));
+        if (!same) throw new LedgerRejected(`event_id ${s.event_id} was already used for a different event`);
+        return this.receipt(e!);
+      }
+      const last = (await store.counters())[s.capture_point];
+      if (s.cp_sig && last !== undefined && s.cp_counter <= last) throw new LedgerRejected(`cp_counter ${s.cp_counter} is not after ${last} (replay?)`);
 
+      const head = (await store.heads())[s.stream];
+      const header: EventHeader = { ...s, seq: head ? head.seq + 1 : 0, prev: head ? head.digest : ZERO_DIGEST, received_at: now.getTime() };
+      const hp = validateEvent(header, "header");
+      if (hp.length) throw new LedgerRejected(`invalid event: ${hp.join("; ")}`);
       const stored: StoredEvent = { index: await store.size(), digest: eventDigest(header), header };
+      const range = await this.compactRange();
       await store.appendEvent(stored);
-      return stored;
+      range.append(fromDigest(stored.digest));
+      return this.receipt(stored);
     });
   }
 
-  /** Sign a checkpoint over the whole log so far (a tree head, RFC 9162 style). */
-  checkpoint(): Promise<Checkpoint> {
+  private async receipt(e: StoredEvent): Promise<AppendReceipt> {
+    const deadline = e.header.received_at + (this.o.maxMergeDelayMs ?? 120_000);
+    const r: AppendReceipt = {
+      aial: SPEC_VERSION, ledger: this.o.origin, event_id: e.header.event_id, index: e.index, digest: e.digest,
+      received_at: e.header.received_at, merge_deadline: deadline,
+    };
+    return signObject(r, this.o.signer);
+  }
+
+  /** Sign a C2SP checkpoint over the whole log. Stream heads go into a private record, behind a salted commitment. */
+  checkpoint(): Promise<string> {
     return this.exclusive(async () => {
-      const { store } = this.opts;
-      const cps = await store.checkpoints();
-      const prev = cps[cps.length - 1];
-      const evs = await store.events();
-      const cp: Checkpoint = {
-        aial: SPEC_VERSION,
-        ledger: this.opts.ledgerId,
-        cp_seq: prev ? prev.cp_seq + 1 : 0,
-        prev_checkpoint: prev ? digestObject(prev) : ZERO_DIGEST,
-        tree_size: evs.length,
-        root: toDigest(merkleRoot(evs.map((e) => fromDigest(e.digest)))),
-        streams: await store.heads(),
-        created_at: this.clock().toISOString(),
-      };
-      const signed = await signObject(cp, this.opts.checkpointSigner);
-      await store.appendCheckpoint(signed);
-      return signed;
+      const { store } = this.o;
+      const range = await this.compactRange();
+      const heads = await store.heads();
+      const salt = (this.o.random ?? randomBytes)(16);
+      const headsRoot = sha256(salt, canonicalBytes(heads));
+      const t = Math.max(this.clock().getTime(), this.lastCheckpointTime);
+      this.lastCheckpointTime = t;
+      const text = checkpointText({
+        origin: this.o.origin, tree_size: range.size, root: range.root(),
+        extensions: [`aial-time ${t}`, `aial-heads ${headsRoot.toString("base64")}`],
+      });
+      const note = formatNote(text, [await signNoteLine(text, this.o.signer)]);
+      const priv: PrivateHeads = { tree_size: range.size, heads, salt: salt.toString("base64") };
+      await store.appendCheckpoint(note, priv);
+      return note;
     });
   }
 
-  /** Proof that event `logIndex` is in a checkpoint (default: the latest one that covers it). */
-  async proveInclusion(logIndex: number, cpSeq?: number): Promise<InclusionProof> {
-    const { store } = this.opts;
-    const cps = await store.checkpoints();
-    const cp = cpSeq === undefined ? cps[cps.length - 1] : cps.find((c) => c.cp_seq === cpSeq);
-    if (!cp || logIndex >= cp.tree_size) throw new Error(`event ${logIndex} is not covered by that checkpoint yet`);
-    const evs = await store.events(0, cp.tree_size);
-    const leaves = evs.map((e) => fromDigest(e.digest));
-    return { event: evs[logIndex]!, checkpoint: cp, proof: inclusionProof(logIndex, leaves).map(toDigest) };
+  /** Latest checkpoint with every cosignature collected for it. */
+  async latestCheckpoint(): Promise<string | undefined> {
+    const cps = await this.o.store.checkpoints();
+    const note = cps[cps.length - 1];
+    return note && this.withCosignatures(note);
   }
 
-  /** Proof that checkpoint `toSeq` extends checkpoint `fromSeq` without rewriting it. */
-  async proveConsistency(fromSeq: number, toSeq: number): Promise<ConsistencyProof> {
-    const { store } = this.opts;
-    const cps = await store.checkpoints();
-    const from = cps.find((c) => c.cp_seq === fromSeq);
-    const to = cps.find((c) => c.cp_seq === toSeq);
-    if (!from || !to || from.tree_size > to.tree_size) throw new Error("unknown or out-of-order checkpoints");
-    const leaves = (await store.events(0, to.tree_size)).map((e) => fromDigest(e.digest));
-    return { from, to, proof: consistencyProof(from.tree_size, leaves).map(toDigest) };
+  async withCosignatures(note: string): Promise<string> {
+    const size = parseCheckpointText(parseNote(note).text).tree_size;
+    const extra = (await this.o.store.cosignatures()).filter((c) => c.tree_size === size).map((c) => c.line);
+    return note + [...new Set(extra)].join("");
   }
 
-  /** Submit the latest checkpoint to a Witness. Returns null if it was already witnessed there. */
-  witness(w: Witness): Promise<WitnessReceipt | null> {
-    return this.exclusive(async () => {
-      const { store } = this.opts;
-      const cps = await store.checkpoints();
-      const cp = cps[cps.length - 1];
-      if (!cp) throw new Error("no checkpoint to witness");
-      const done = (await store.witnesses()).some((r) => r.witness === w.name && r.cp_seq === cp.cp_seq);
-      if (done) return null;
-      const checkpoint_digest = digestObject(cp);
-      const receipt: WitnessReceipt = {
-        aial: SPEC_VERSION,
-        ledger: this.opts.ledgerId,
-        cp_seq: cp.cp_seq,
-        checkpoint_digest,
-        witness: w.name,
-        receipt: await w.submit(checkpoint_digest),
-      };
-      await store.appendWitness(receipt);
-      return receipt;
-    });
+  /**
+   * Ask cosigning witnesses to cosign the latest checkpoint. Each witness
+   * checks a consistency proof from the last size it saw before signing.
+   * Returns the names of witnesses that cosigned.
+   */
+  async requestCosignatures(witnesses: CosigningWitness[]): Promise<string[]> {
+    const cps = await this.o.store.checkpoints();
+    const note = cps[cps.length - 1];
+    if (!note) throw new Error("no checkpoint yet");
+    const size = parseCheckpointText(parseNote(note).text).tree_size;
+    const leaves = (await this.o.store.events(0, size)).map((e) => fromDigest(e.digest));
+    const ok: string[] = [];
+    for (const w of witnesses) {
+      try {
+        const old = await w.knownSize(this.o.origin);
+        const proof = consistencyProof(Math.min(old, size), leaves).map(toDigest);
+        const line = await w.addCheckpoint(note, old, proof);
+        await this.o.store.appendCosignature({ tree_size: size, line });
+        ok.push(w.name);
+      } catch {
+        // A witness that is down or refuses is simply missing from the quorum.
+      }
+    }
+    return ok;
+  }
+
+  /** Optional existence timestamp (chain anchor, RFC 3161, OpenTimestamps). Never counts as a witness. */
+  async timestamp(t: Timestamper): Promise<TimestampReceipt> {
+    const cps = await this.o.store.checkpoints();
+    const note = cps[cps.length - 1];
+    if (!note) throw new Error("no checkpoint yet");
+    const text = parseNote(note).text;
+    const digest = toDigest(sha256(Buffer.from(text, "utf8")));
+    const r: TimestampReceipt = {
+      aial: SPEC_VERSION, ledger: this.o.origin, tree_size: parseCheckpointText(text).tree_size,
+      checkpoint_digest: digest, timestamper: t.name, receipt: await t.timestamp(digest),
+    };
+    await this.o.store.appendTimestamp(r);
+    return r;
+  }
+
+  async proveInclusion(index: number): Promise<InclusionProof> {
+    const note = await this.latestCheckpoint();
+    if (!note) throw new Error("no checkpoint yet");
+    const size = parseCheckpointText(parseNote(note).text).tree_size;
+    if (index >= size) throw new Error(`event ${index} is not in a checkpoint yet`);
+    const evs = await this.o.store.events(0, size);
+    return { event: evs[index]!, checkpoint: note, proof: inclusionProof(index, evs.map((e) => fromDigest(e.digest))).map(toDigest) };
+  }
+
+  async proveConsistency(fromSize: number, toSize?: number): Promise<ConsistencyProof> {
+    const notes = await this.o.store.checkpoints();
+    const bySize = new Map(notes.map((n) => [parseCheckpointText(parseNote(n).text).tree_size, n]));
+    const to = toSize === undefined ? notes[notes.length - 1] : bySize.get(toSize);
+    const from = bySize.get(fromSize);
+    if (!from || !to) throw new Error("unknown checkpoint size");
+    const n = parseCheckpointText(parseNote(to).text).tree_size;
+    const leaves = (await this.o.store.events(0, n)).map((e) => fromDigest(e.digest));
+    return { from: await this.withCosignatures(from), to: await this.withCosignatures(to), proof: consistencyProof(fromSize, leaves).map(toDigest) };
+  }
+
+  /** Public export for verifiers: events, checkpoints with cosignatures, timestamps. No private heads. */
+  async export(): Promise<{ events: StoredEvent[]; checkpoints: string[]; timestamps: TimestampReceipt[] }> {
+    const cps = await this.o.store.checkpoints();
+    return {
+      events: await this.o.store.events(),
+      checkpoints: await Promise.all(cps.map((c) => this.withCosignatures(c))),
+      timestamps: await this.o.store.timestamps(),
+    };
+  }
+
+  /** Public key entry for verifiers' trust policies. */
+  static trustedKey(signer: Signer): TrustedKey {
+    return { name: signer.name, role: "ledger", public_key: Buffer.from(signer.publicKey()).toString("base64url") };
+  }
+
+  static captureKeysIn(keys: TrustedKey[]): TrustedKey[] {
+    return keys.filter((k) => k.role === "capture");
   }
 }
+
+
