@@ -5,25 +5,29 @@ import os
 import pytest
 
 from aial import (
-    Ed25519Signer, b64url, b64url_decode, canonicalize, commit_body, consistency_proof, digest_object,
-    event_digest, from_digest, inclusion_proof, merkle_root, to_digest, verify_consistency, verify_inclusion,
-    verify_ledger, verify_object_signature,
+    CanonicalizationError, Ed25519Signer, b64url, canonicalize, commit_body, consistency_proof, cosign_line, event_digest,
+    from_digest, inclusion_proof, merkle_root, note_key_id, parse_note, sign_note_line, sign_object, statement_of,
+    subject_tag, to_digest, verify_consistency, verify_inclusion, verify_ledger,
 )
 
-V = json.load(open(os.path.join(os.path.dirname(__file__), "..", "..", "..", "spec", "test-vectors", "v0.2.json"), encoding="utf-8"))
+V = json.load(open(os.path.join(os.path.dirname(__file__), "..", "..", "..", "spec", "test-vectors", "v0.3.json"), encoding="utf-8"))
 
 
 def test_jcs():
     for c in V["jcs"]:
         assert canonicalize(c["input"]) == c["canonical"]
-    for c in V["jcs_must_reject"]:
-        with pytest.raises(ValueError):
+    for c in V["jcs_floats"]:
+        assert canonicalize(c["input"], allow_floats=True) == c["canonical"]
+    for c in V["jcs_header_must_reject"]:
+        with pytest.raises(CanonicalizationError):
             canonicalize(c)
 
 
-def test_body_commitment():
+def test_body_commitment_and_subject_tag():
     b = V["body_commitment"]
     assert commit_body(b["body"], bytes.fromhex(b["salt_hex"])).body_digest == b["body_digest"]
+    s = V["subject_tag"]
+    assert subject_tag(bytes.fromhex(s["link_key_hex"]), s["event_id"]) == s["subject_tag"]
 
 
 def test_merkle():
@@ -38,22 +42,37 @@ def test_merkle():
             assert verify_consistency(c["old_size"], len(leaves), from_digest(c["old_root"]), from_digest(t["root"]), [from_digest(x) for x in c["proof"]])
 
 
-def test_signing_and_event():
-    s = Ed25519Signer.from_seed(V["signing"]["kid"], bytes.fromhex(V["signing"]["seed_hex"]))
-    assert b64url(s.public_key()) == V["signing"]["public_key"]
-    h = V["event"]["header"]
-    assert event_digest(h) == V["event"]["digest"]
-    assert canonicalize({k: v for k, v in h.items() if k != "sig"}) == V["event"]["canonical"]
-    assert verify_object_signature(h, {s.kid: s.public_key()})
-    # Ed25519 is deterministic, so Python must produce the same signature bytes.
-    from aial import sign_object
-    assert sign_object(h, s)["sig"] == h["sig"]
+def test_keys_notes_and_cosignatures_are_byte_exact():
+    k = V["keys"]
+    ledger = Ed25519Signer.from_seed(k["ledger"]["name"], bytes.fromhex(k["ledger"]["seed_hex"]))
+    assert b64url(ledger.public_key()) == k["ledger"]["public_key"]
+    assert note_key_id(ledger.name, 1, ledger.public_key()).hex() == k["ledger"]["note_key_id_hex"]
+    w = Ed25519Signer.from_seed(k["witnesses"][0]["name"], bytes.fromhex(k["witnesses"][0]["seed_hex"]))
+    assert note_key_id(w.name, 4, w.public_key()).hex() == k["witnesses"][0]["cosig_key_id_hex"]
+    assert sign_note_line(V["note"]["text"], ledger) == V["note"]["log_signature_line"]
+    assert cosign_line(V["note"]["text"], w, V["note"]["cosignature_timestamp"]) == V["note"]["cosignature_line"]
+    assert parse_note(V["note"]["note"]).text == V["note"]["text"]
+
+
+def test_statement_signature_and_event_digest():
+    s = V["statement"]
+    assert canonicalize(statement_of(s["signed_statement"])) == s["signing_input"]
+    cp = Ed25519Signer.from_seed(V["keys"]["capture"]["name"], bytes.fromhex(V["keys"]["capture"]["seed_hex"]))
+    assert sign_object(statement_of(s["signed_statement"]), cp, "cp_sig")["cp_sig"] == s["signed_statement"]["cp_sig"]
+    assert event_digest(s["header"]) == s["digest"]
+
+
+def _verify(L, v=None):
+    v = v or {}
+    return verify_ledger(v.get("events", L["events"]), v.get("checkpoints", L["checkpoints"]), v.get("policy", L["policy"]),
+                         receipts=v.get("receipts", L["receipts"]), private_heads=v.get("private_heads", L["private_heads"]))
 
 
 def test_ledger_and_variants():
-    keys = {k: b64url_decode(v) for k, v in V["ledger"]["public_keys"].items()}
-    r = verify_ledger(V["ledger"]["events"], V["ledger"]["checkpoints"], keys)
-    assert r.verdict == "valid", r.errors
-    assert [digest_object(c) for c in V["ledger"]["checkpoints"]] == V["ledger"]["checkpoint_digests"]
+    L = V["ledger"]
+    r = _verify(L)
+    assert r.verdict == L["expected"]["verdict"], (r.errors, r.missing)
+    assert r.claims == L["expected"]["claims"]
+    assert r.summary == L["expected"]["summary"]
     for v in V["ledger_variants"]:
-        assert verify_ledger(v["events"], v["checkpoints"], keys).verdict == v["expected_verdict"], v["name"]
+        assert _verify(L, v).verdict == v["expected_verdict"], v["name"]

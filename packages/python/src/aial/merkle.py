@@ -112,3 +112,27 @@ def verify_consistency(m: int, n: int, old_root: bytes, new_root: bytes, proof: 
         fn >>= 1
         sn >>= 1
     return sn == 0 and fr == old_root and sr == new_root
+
+
+class CompactRange:
+    """Incremental Merkle root over appended leaves in O(log n) memory."""
+
+    def __init__(self) -> None:
+        self._nodes: list[tuple[int, bytes]] = []
+        self.size = 0
+
+    def append(self, leaf: bytes) -> None:
+        node = (1, leaf_hash(leaf))
+        while self._nodes and self._nodes[-1][0] == node[0]:
+            left = self._nodes.pop()
+            node = (left[0] * 2, node_hash(left[1], node[1]))
+        self._nodes.append(node)
+        self.size += 1
+
+    def root(self) -> bytes:
+        if self.size == 0:
+            return sha256(b"")
+        r = self._nodes[-1][1]
+        for _, h in reversed(self._nodes[:-1]):
+            r = node_hash(h, r)
+        return r

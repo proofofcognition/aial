@@ -59,7 +59,7 @@ export interface Statement {
   state_root_after?: string;
   /** Written to the Capture Point's write-ahead log first, replayed later. */
   buffered?: boolean;
-  /** Imported or backfilled history. Never Tier A. */
+  /** Imported or backfilled history, not captured live. */
   imported?: boolean;
   ext?: Record<string, string | number | boolean>;
 }

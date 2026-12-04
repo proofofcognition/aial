@@ -156,7 +156,7 @@ export interface CapturePointOptions {
   /** Max buffered events, all risk levels. Default 1000. */
   walLimit?: number;
   /** Receives every signed append receipt. Keep them outside the operator's log. */
-  onReceipt?: (r: AppendReceipt) => void | Promise<void>;
+  onReceipt?: (r: AppendReceipt) => unknown;
   /** Called whenever an event had to be buffered. Wire this to alerting. */
   onAuditDegraded?: (err: unknown, pending: number) => void;
   clock?: () => number;

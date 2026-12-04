@@ -1,15 +1,13 @@
 from __future__ import annotations
 
 import base64
-from typing import Any, Mapping, Protocol
+from typing import Any, Mapping, Protocol, Sequence
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from .canonical import canonical_bytes
-
-PublicKeys = Mapping[str, bytes]  # kid -> raw 32-byte Ed25519 public key
 
 
 def b64url(b: bytes) -> str:
@@ -21,28 +19,31 @@ def b64url_decode(s: str) -> bytes:
 
 
 class Signer(Protocol):
-    """Signs bytes. Production deployments implement this with a KMS/HSM outside the agent's reach."""
-    kid: str
-    alg: str
+    """Signs bytes with an Ed25519 key. Production deployments implement this with a KMS
+    or HSM in the signer's own trust domain, so the agent never holds the key."""
+    name: str
 
     def sign(self, message: bytes) -> bytes: ...
+    def public_key(self) -> bytes: ...
 
 
 class Ed25519Signer:
-    """In-process Ed25519 signer, for tests and development."""
-    alg = "EdDSA"
+    """In-process Ed25519 signer, for tests and development only."""
 
-    def __init__(self, kid: str, key: Ed25519PrivateKey):
-        self.kid = kid
+    def __init__(self, name: str, key: Ed25519PrivateKey):
+        self.name = name
         self._key = key
 
     @classmethod
-    def generate(cls, kid: str) -> "Ed25519Signer":
-        return cls(kid, Ed25519PrivateKey.generate())
+    def generate(cls, name: str) -> "Ed25519Signer":
+        return cls(name, Ed25519PrivateKey.generate())
 
     @classmethod
-    def from_seed(cls, kid: str, seed: bytes) -> "Ed25519Signer":
-        return cls(kid, Ed25519PrivateKey.from_private_bytes(seed))
+    def from_seed(cls, name: str, seed: bytes) -> "Ed25519Signer":
+        """From a 32-byte RFC 8032 seed."""
+        if len(seed) != 32:
+            raise ValueError("Ed25519 seed must be 32 bytes")
+        return cls(name, Ed25519PrivateKey.from_private_bytes(seed))
 
     def sign(self, message: bytes) -> bytes:
         return self._key.sign(message)
@@ -51,22 +52,31 @@ class Ed25519Signer:
         return self._key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
 
 
-def sign_object(obj: Mapping[str, Any], signer: Signer) -> dict[str, Any]:
-    rest = {k: v for k, v in obj.items() if k != "sig"}
-    value = b64url(signer.sign(canonical_bytes(rest)))
-    return {**rest, "sig": {"kid": signer.kid, "alg": signer.alg, "value": value}}
-
-
-def verify_object_signature(obj: Mapping[str, Any], keys: PublicKeys) -> bool:
-    sig = obj.get("sig")
-    if not isinstance(sig, Mapping) or sig.get("alg") != "EdDSA" or not isinstance(sig.get("value"), str):
+def ed25519_verify(message: bytes, signature: bytes, pub: bytes) -> bool:
+    if len(pub) != 32 or len(signature) != 64:
         return False
-    raw = keys.get(sig.get("kid"))
-    if raw is None or len(raw) != 32:
-        return False
-    rest = {k: v for k, v in obj.items() if k != "sig"}
     try:
-        Ed25519PublicKey.from_public_bytes(raw).verify(b64url_decode(sig["value"]), canonical_bytes(rest))
+        Ed25519PublicKey.from_public_bytes(pub).verify(signature, message)
         return True
     except (InvalidSignature, ValueError):
+        return False
+
+
+def _strip(obj: Mapping[str, Any], keys: Sequence[str]) -> dict[str, Any]:
+    return {k: v for k, v in obj.items() if k not in keys}
+
+
+def sign_object(obj: Mapping[str, Any], signer: Signer, field: str = "sig", exclude: Sequence[str] = ()) -> dict[str, Any]:
+    """Sign JCS(obj without ``field`` and ``exclude``) and return a copy with ``field`` set."""
+    value = b64url(signer.sign(canonical_bytes(_strip(obj, [field, *exclude]))))
+    return {**obj, field: {"kid": signer.name, "alg": "EdDSA", "value": value}}
+
+
+def verify_object_signature(obj: Mapping[str, Any], pub: bytes, field: str = "sig", exclude: Sequence[str] = ()) -> bool:
+    sig = obj.get(field)
+    if not isinstance(sig, Mapping) or sig.get("alg") != "EdDSA" or not isinstance(sig.get("value"), str):
+        return False
+    try:
+        return ed25519_verify(canonical_bytes(_strip(obj, [field, *exclude])), b64url_decode(sig["value"]), pub)
+    except ValueError:
         return False
